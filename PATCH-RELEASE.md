@@ -33,7 +33,9 @@
 | `4.0.1` | 2026-11-18 | 可用 | 指纹净化九项正确性修复 (**行为修复**，非新功能)：A1 拆出独立开关、请求体深拷贝、作用范围可配、工具入参 JSON 校验、空内容处理、日志防自污染、规则表合并、识别 2xx 错误体、新增黄金回归脚本 |
 | `4.2.0` | 2026-11-18 | 可用 | 按官方 CodeBuddy IDE 4.12.4 抓包对齐请求头：补客户端埋点头、版本号升到 4.12.4、恢复 `X-B3-ParentSpanId`、删除官方从不发送的冗余头、ID 形态改为 32 位小写 hex |
 | `4.2.1` | 2026-11-18 | 可用 | A2 注入块迁移：user 消息里的宿主指令块迁到 system 消息末尾，网关展示的提示词恢复成真实问题 |
-| `4.3.0` | 2026-11-19 | **当前** | 回合级请求 ID (用量页按回合归并) ：同一用户回合的多次上游请求复用同一个 `X-Request-ID`，用量页合并成一行、积分求和；`CODEBUDDY_TURN_REQUEST_ID=off` 可退回旧行为 |
+| `4.3.0` | 2026-11-19 | 可用 | 回合级请求 ID (用量页按回合归并) ：同一用户回合的多次上游请求复用同一个 `X-Request-ID`，用量页合并成一行、积分求和；`CODEBUDDY_TURN_REQUEST_ID=off` 可退回旧行为 |
+| `4.3.1` | 2026-11-21 | 可用 | 登录引导治理：默认不再自动弹浏览器 (改落盘 `codebuddy-login-url.txt` + 提示 `/codebuddy-login`，自动开浏览器需 `CODEBUDDY_AUTO_LOGIN=on` 且有 TTY) ，非手动触发加 30 分钟跨进程冷却，`/v3/config` 空骨架不再伪装成 1 个模型 |
+| `4.3.2` | 2026-11-21 | **当前** | **Windows 登录链接被 cmd 截断的真因修复**：`cmd /c start "" <url>` 会把 `&state=...` 当命令分隔符，实际只打开 `...login?platform=VSCode`，服务端 301 到无 state 的 `/login/?platform=VSCode` 后报"登录链接不完整"，登录永远无法完成；改用 `rundll32.exe url.dll,FileProtocolHandler <url>` 直连 ShellExecute |
 
 ---
 
@@ -184,6 +186,22 @@
 - 派生必须用**净化前**的原始 `messages` 计算 (净化会丢弃空 assistant 消息，导致后面 user 消息下标漂移)
 - 开关 `CODEBUDDY_TURN_REQUEST_ID=off` 退回「每请求新 ID」的旧行为
 - 端到端验证：一次真实 OpenCode 回合 (工具调用循环 3 次上游请求) 在用量页合并成 1 行、积分求和
+
+### 4.3.1 — 登录引导治理 (登录页不再无限弹)
+
+- **现象**：Windows 上每次开机 / 每次启动 OpenCode (含桌面端后台重载、OpenChamber、多开实例) 都会弹一次 CodeBuddy 登录页；凭据彻底失效时形成"关不完的标签页"。同时日志里 `model discovery succeeded: 1 model(s)` 掩盖了真实鉴权失效
+- **根因**：`config` 钩子只要判定 `loginNeeded` 就无条件 `openInBrowser`，没有跨进程冷却；同一进程内 `config` 也可能被宿主调用多次。另一路 `fetchRemoteModels` 在 craft 模型为空时 `return [DEFAULT_MODEL]`，把"上游空骨架"伪装成"发现 1 个模型"
+- **修复**：新增 `CODEBUDDY_AUTO_LOGIN` (默认 `off`) 与 30 分钟跨进程冷却 (`~/.local/share/opencode/codebuddy-login-attempt.json`)；登录链接一律写入 `~/.local/share/opencode/codebuddy-login-url.txt` 并日志输出；`/codebuddy-login` 作为手动入口始终放行并重置冷却；无 TTY 环境绝不自动开浏览器；`/v3/config` 空骨架改为返回空数组并打明确告警
+- **注意**：`12153: refresh token is invalid` 表示离线会话已被服务端注销，只能重新登录 —— 此时刷新失败**不代表** access token 一定失效，但本机实测 access token 也已过期，仍需走一次 `/codebuddy-login`
+
+### 4.3.2 — Windows 登录链接被 `cmd` 截断 (登录永远无法完成的真因)
+
+- **现象**：浏览器打开的是 `https://www.codebuddy.cn/login/?platform=VSCode`，页面报"登录失败 - 登录链接不完整，请返回客户端点击「复制登录链接」后粘贴到浏览器打开"；无论怎么登都完不成，插件也就永远拿不到新令牌
+- **根因**：`openInBrowser` 在 Windows 上用 `cmd.exe /c start "" <url>`，而 Node 的 `spawn` 只对含空白的参数加引号，URL 里没有空格，于是 `&state=<uuid>` 被 `cmd.exe` 当成命令分隔符 —— 实际打开的 URL 在 `platform=VSCode` 处就被截断，并额外尝试执行 `state=<uuid>` 这条命令
+- **取证**：`spawnSync(COMSPEC, ["/c","echo","https://copilot.tencent.com/login?platform=VSCode&state=abc"])` 输出 `https://copilot.tencent.com/login?platform=VSCode`，stderr 为 `'state' is not recognized as an internal or external command`
+- **为什么只在部分设备出现**：只有走到"需要登录"分支才会调 `openInBrowser`；凭据有效时从不触发，所以开发机看起来"一切正常"
+- **修复**：Windows 分支改用 `rundll32.exe url.dll,FileProtocolHandler <url>`，参数直接交给 ShellExecute，不经过 `cmd` 解析，`&` 与 `%` 都不会被拆；实测打开后的标签页 URL 完整保留 `&state=<uuid>` (另实测 `explorer.exe <url>` 在本机不打开浏览器，故不采用)
+- **补充**：新增 `scripts/codebuddy-login.mjs` (`npm run login`) —— 不依赖 OpenCode 与任何大模型的独立 OAuth 登录脚本，生成 state → 打开浏览器 → 轮询 → 原子写回 `auth.json`，写前备份，登录后自检 craft 模型数；同时澄清 `/codebuddy-login` 在 OpenCode 1.19.6 下仍会产生一轮模型调用 (日志可见 `stream providerID=...`) ，不是零模型路径
 
 ---
 

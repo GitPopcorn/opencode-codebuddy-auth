@@ -275,7 +275,16 @@ async function fetchRemoteModels(
 	const modelMap = new Map(allModels.map((m) => [m.id, m]));
 	const craftAgent = (body.data.agents || []).find((a) => a.name === CONFIG.agentIntent);
 	const craftIds = craftAgent?.models || [];
-	if (craftIds.length === 0) return [DEFAULT_MODEL];
+	if (craftIds.length === 0) {
+		// NOTE 上游对失效凭据不返回 401，而是 code:0 + models/agents 全 null 的空骨架。
+		// 此处必须返回空数组 (而不是伪装成 1 个模型) ，让 config 钩子打出 "0 models" 的
+		// 明确告警，否则日志会误报 "model discovery succeeded: 1 model(s)" 掩盖鉴权失效。
+		log(
+			"warn",
+			`[${VERSION_TAG}] /v3/config returned empty skeleton (models=${allModels.length}, agents=${(body.data.agents || []).length}, craft=${craftIds.length}) — credential likely invalid or account has no craft models`,
+		);
+		return [];
+	}
 	return craftIds.map((id) => modelMap.get(id)).filter((m): m is RemoteModel => !!m?.supportsToolCall);
 }
 
@@ -2272,7 +2281,7 @@ const REASONING_BATCH_CHARS = 400;
 //            同一个 X-Request-ID (由 sessionID + 最后一条 user 消息下标 sha256 派生) ——
 //            实测上游用量页按该 ID 归并，一个回合合并成一行、积分求和；
 //            可用 CODEBUDDY_TURN_REQUEST_ID=off 退回每请求新 ID 的旧行为
-const FORK_VERSION = "4.3.0";
+const FORK_VERSION = "4.3.2";
 const VERSION_TAG = `codebuddy-fork-v${FORK_VERSION}`;
 
 function buildReasoningChunk(reasoningText: string): string {
@@ -2661,6 +2670,19 @@ const GUIDED_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 /** 同一类自愈动作的冷却时间 (防止 toast 刷屏)  */
 const SELF_HEAL_COOLDOWN_MS = 5 * 60 * 1000;
 
+/**
+ * 自动引导登录的跨进程冷却时间。
+ * 旧行为：每次 config 钩子 (每次启动 / 桌面端重载 / 多开实例) 都会拉起浏览器，
+ * 凭据彻底失效时形成"浏览器开不完"的死循环。新行为：非手动触发在窗口内最多一次。
+ */
+const GUIDED_LOGIN_AUTO_COOLDOWN_MS = 30 * 60 * 1000;
+
+/** 登录尝试时间戳侧车文件名 (与 auth.json 同目录，用于跨进程冷却) */
+const LOGIN_ATTEMPT_FILE = "codebuddy-login-attempt.json";
+
+/** 登录链接落地文件名 (浏览器打不开或链接报错时，用户可从此文件复制) */
+const LOGIN_URL_FILE = "codebuddy-login-url.txt";
+
 /** 同一条命令的去重窗口 (命令钩子 + 事件兜底双路触发时只执行一次)  */
 const COMMAND_DEDUPE_MS = 60 * 1000;
 
@@ -2752,6 +2774,75 @@ function getAuthFilePath(): string {
 
 function getSidecarFilePath(): string {
 	return path.join(getOpencodeDataDir(), ACCOUNT_SIDECAR_FILE);
+}
+
+function getLoginAttemptFilePath(): string {
+	return path.join(getOpencodeDataDir(), LOGIN_ATTEMPT_FILE);
+}
+
+function getLoginUrlFilePath(): string {
+	return path.join(getOpencodeDataDir(), LOGIN_URL_FILE);
+}
+
+/**
+ * 读取上次引导登录的发起时刻 (跨进程冷却用) 。
+ * 失败一律返回 0 —— 宁可多开一次也不能因侧车损坏而永久禁止登录。
+ */
+function readLoginAttemptAt(): number {
+	try {
+		const raw = fs.readFileSync(getLoginAttemptFilePath(), "utf8");
+		const parsed = JSON.parse(raw) as { at?: unknown };
+		return typeof parsed?.at === "number" ? parsed.at : 0;
+	} catch {
+		return 0;
+	}
+}
+
+/** 记录本次引导登录的发起时刻 (失败忽略) */
+function writeLoginAttemptAt(at: number): void {
+	try {
+		const dir = getOpencodeDataDir();
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(getLoginAttemptFilePath(), `${JSON.stringify({ at }, null, 2)}\n`, "utf8");
+	} catch {
+		/* 侧车写入失败不影响登录 */
+	}
+}
+
+/**
+ * 把登录链接落盘，返回文件路径 (失败返回空串) 。
+ * 用途：浏览器自动打开失败 / 页面报 "登录链接不完整" 时，用户仍能从该文件复制可用链接。
+ */
+function writeLoginUrlFile(url: string): string {
+	try {
+		const dir = getOpencodeDataDir();
+		fs.mkdirSync(dir, { recursive: true });
+		const filePath = getLoginUrlFilePath();
+		fs.writeFileSync(filePath, `${url}\n`, "utf8");
+		return filePath;
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * 是否允许自动拉起浏览器。
+ * 默认关闭 (opt-in) ：只有显式 CODEBUDDY_AUTO_LOGIN=on 才自动开浏览器，
+ * 否则一律只落盘链接 + 提示用户执行 /codebuddy-login。
+ * 这样 boot / 桌面端后台重载 / 多开实例都不会再无休止地弹登录页。
+ */
+function isAutoLoginEnabled(): boolean {
+	const value = (process.env.CODEBUDDY_AUTO_LOGIN || "").trim().toLowerCase();
+	return value === "on" || value === "1" || value === "true";
+}
+
+/** 当前宿主是否有交互终端 (无 TTY 的 headless 运行绝不自动开浏览器) */
+function isInteractiveHost(): boolean {
+	try {
+		return process.stdout?.isTTY === true;
+	} catch {
+		return false;
+	}
 }
 
 /** 读取磁盘上的 CodeBuddy 凭据 (宿主无 client.auth.get，只能读文件)  */
@@ -2915,9 +3006,17 @@ function openInBrowser(url: string, log: LogFn): boolean {
 		let command: string;
 		let args: string[];
 		if (process.platform === "win32") {
-			// cmd /c start "" "<url>" —— start 的首个引号参数是窗口标题，必须显式给空串
-			command = "cmd.exe";
-			args = ["/c", "start", "", url];
+			// WARN 绝不能用 cmd /c start 打开带查询串的 URL ！
+			// cmd.exe 会把 URL 里的 & 当成命令分隔符，于是
+			//   https://copilot.tencent.com/login?platform=VSCode&state=xxx
+			// 被截断成 https://copilot.tencent.com/login?platform=VSCode，
+			// 服务端 301 到 https://www.codebuddy.cn/login/?platform=VSCode (无 state) 后，
+			// 页面报 "登录失败 - 登录链接不完整"，且 state 永远到不了服务端，登录必然失败。
+			// 也不能用 explorer.exe <url>：本机实测它不会打开浏览器 (把 https: 当路径)。
+			// rundll32 的 FileProtocolHandler 直接走 ShellExecute，参数不经过 cmd 解析，
+			// 实测 URL 里的 & 与后续查询串完整保留。
+			command = "rundll32.exe";
+			args = ["url.dll,FileProtocolHandler", url];
 		} else if (process.platform === "darwin") {
 			command = "open";
 			args = [url];
@@ -3022,10 +3121,24 @@ async function pollTokenForLogin(
 	return { ok: false, reason: "等待登录超时 (5 分钟) " };
 }
 
+/**
+ * 引导登录的触发来源。
+ *   manual  —— 用户显式执行 /codebuddy-login，永远放行并打开浏览器
+ *   startup —— config 钩子启动自检，受跨进程冷却与自动开关约束
+ *   session —— 会话内 401/403 自愈，同样受冷却约束
+ */
+type GuidedLoginOrigin = "manual" | "startup" | "session";
+
+/** 判断本次引导登录是否应真正拉起浏览器 */
+function shouldOpenBrowserForLogin(origin: GuidedLoginOrigin): boolean {
+	if (origin === "manual") return true;
+	return isAutoLoginEnabled() && isInteractiveHost();
+}
+
 /** 真正执行一次引导登录：开浏览器 -> 轮询 -> 落盘 -> 更新侧车 -> 提示 */
-async function performGuidedLogin(reason: string): Promise<boolean> {
+async function performGuidedLogin(reason: string, origin: GuidedLoginOrigin): Promise<boolean> {
 	const log = hostLog;
-	log("info", `[${VERSION_TAG}] guided login started (reason=${reason})`);
+	log("info", `[${VERSION_TAG}] guided login started (reason=${reason}, origin=${origin})`);
 	let state = "";
 	let url = "";
 	try {
@@ -3037,7 +3150,36 @@ async function performGuidedLogin(reason: string): Promise<boolean> {
 		showToast(`CodeBuddy 登录初始化失败：${String(err)}`, "error");
 		return false;
 	}
-	openInBrowser(url, log);
+	// STEP 登录链接落盘 —— 浏览器没弹出来 / 页面报链接不完整时仍可手动复制
+	const urlFile = writeLoginUrlFile(url);
+	if (urlFile) {
+		log("info", `[${VERSION_TAG}] guided login url written to ${urlFile}`);
+	}
+
+	// STEP 按来源决定是否自动开浏览器
+	const openBrowser = shouldOpenBrowserForLogin(origin);
+	if (openBrowser) {
+		openInBrowser(url, log);
+		log("info", `[${VERSION_TAG}] guided login browser opened (origin=${origin})`);
+	} else {
+		log(
+			"warn",
+			`[${VERSION_TAG}] guided login browser NOT opened (origin=${origin}, auto=${isAutoLoginEnabled() ? "on" : "off"}, tty=${isInteractiveHost() ? "yes" : "no"}); run /codebuddy-login or open the URL from ${urlFile || "the log"}`,
+		);
+	}
+	if (urlFile) {
+		showToast(
+			`CodeBuddy 需要重新登录：链接已写入 ${urlFile}，也可执行 /codebuddy-login`,
+			"warning",
+		);
+	} else {
+		showToast("CodeBuddy 需要重新登录：请执行 /codebuddy-login", "warning");
+	}
+	if (!openBrowser) {
+		// 没有把浏览器交到用户手上时，5 分钟轮询没有意义 —— 直接结束，避免占资源
+		return false;
+	}
+
 	const result = await pollTokenForLogin(state, Date.now() + GUIDED_LOGIN_TIMEOUT_MS, log);
 	if (!result.ok || !result.data) {
 		const reasonText = result.reason || "未知原因";
@@ -3055,10 +3197,14 @@ async function performGuidedLogin(reason: string): Promise<boolean> {
 }
 
 /**
- * 引导登录入口 (单飞) 。
- * 并发调用共享同一次尝试，避免重复开浏览器、重复轮询。
+ * 引导登录入口 (单飞 + 跨进程冷却) 。
+ * 并发调用共享同一次尝试，避免重复开浏览器、重复轮询；
+ * 非手动来源还受 30 分钟跨进程冷却约束，杜绝 boot / 多开实例反复弹登录页。
  */
-async function runGuidedLogin(reason: string): Promise<boolean> {
+async function runGuidedLogin(
+	reason: string,
+	origin: GuidedLoginOrigin = "startup",
+): Promise<boolean> {
 	if (guidedLoginPromise) {
 		hostLog(
 			"info",
@@ -3066,7 +3212,24 @@ async function runGuidedLogin(reason: string): Promise<boolean> {
 		);
 		return guidedLoginPromise;
 	}
-	guidedLoginPromise = performGuidedLogin(reason).finally(() => {
+	if (origin !== "manual") {
+		const now = Date.now();
+		const last = readLoginAttemptAt();
+		const elapsed = now - last;
+		if (last > 0 && elapsed < GUIDED_LOGIN_AUTO_COOLDOWN_MS) {
+			const left = Math.ceil((GUIDED_LOGIN_AUTO_COOLDOWN_MS - elapsed) / 1000);
+			hostLog(
+				"info",
+				`[${VERSION_TAG}] guided login skipped (auto cooldown, ${left}s left, reason=${reason}); run /codebuddy-login to force`,
+			);
+			return false;
+		}
+		writeLoginAttemptAt(now);
+	} else {
+		// 手动触发：重置冷却窗口，后续自动路径不会紧接着再弹一次
+		writeLoginAttemptAt(Date.now());
+	}
+	guidedLoginPromise = performGuidedLogin(reason, origin).finally(() => {
 		guidedLoginPromise = null;
 	});
 	return guidedLoginPromise;
@@ -3254,7 +3417,7 @@ async function handleCodebuddyCommand(command: string, args: string): Promise<vo
 	if (cmd !== COMMAND_LOGIN && cmd !== COMMAND_DOCTOR) return;
 	hostLog("info", `[${VERSION_TAG}] command ${cmd} intercepted (args=${args || ""})`);
 	if (cmd === COMMAND_LOGIN) {
-		void runGuidedLogin("manual command").catch(() => {});
+		void runGuidedLogin("manual command", "manual").catch(() => {});
 		return;
 	}
 	const report = await buildDiagnosis();
@@ -3289,8 +3452,7 @@ async function handleSessionAuthFailure(error: unknown): Promise<void> {
 		return;
 	}
 	log("warn", `[${VERSION_TAG}] session auth failure: refresh unavailable, guided login required`);
-	void runGuidedLogin("session auth failure").catch(() => {});
-	showToast("CodeBuddy 登录已失效，已打开浏览器请完成登录", "warning");
+	void runGuidedLogin("session auth failure", "session").catch(() => {});
 }
 
 
@@ -3443,11 +3605,11 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 				}
 			}
 
-			// 需要登录：不阻塞启动 —— 后台发起引导登录，同时给用户一个提示
+			// 需要登录：绝不阻塞启动 —— 默认只提示 + 落盘链接，不自动弹浏览器
+			// (自动弹浏览器需显式 CODEBUDDY_AUTO_LOGIN=on，防止 boot / 多开实例反复弹)
 			if (loginNeeded) {
 				log("warn", `[${VERSION_TAG}] guided login required (${loginReason})`);
-				showToast("CodeBuddy 登录凭据缺失或已失效，正在发起重新登录 (浏览器将自动打开) ", "warning");
-				void runGuidedLogin(loginReason || "startup").catch(() => {});
+				void runGuidedLogin(loginReason || "startup", "startup").catch(() => {});
 			}
 
 			for (const m of discovered) {

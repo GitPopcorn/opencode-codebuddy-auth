@@ -13,6 +13,7 @@ OpenCode 插件，为 CodeBuddy 提供 IOA OAuth 认证和请求拦截。单文�
 ```bash
 npm install && npm run build   # tsc 编译到仓库根目录 (index.js + index.d.ts，非 dist/)
 node scripts/verify-fingerprint.mjs   # 指纹净化黄金回归测试 (零依赖，纯 node)
+npm run login                  # 独立 OAuth 登录 (不依赖 OpenCode / 大模型)，见 scripts/codebuddy-login.mjs
 ```
 
 无 lint、无 CI。只有 `npm run build`；`scripts/verify-fingerprint.mjs` 是独立的
@@ -70,7 +71,7 @@ node scripts/verify-fingerprint.mjs   # 指纹净化黄金回归测试 (零依�
 
 ### 凭据自愈与指纹净化
 
-- 启动期自检：无凭据或刷新失败 → 自动拉起浏览器重登 (`plugin/auth/state` → 浏览器 → 轮询 `plugin/auth/token`，`11217` 表示登录中) → 经 `client.auth.set` 落盘
+- 启动期自检：无凭据或刷新失败 → 默认**只落盘登录链接并提示** (`~/.local/share/opencode/codebuddy-login-url.txt`)，不再自动弹浏览器；需自动开浏览器时显式设 `CODEBUDDY_AUTO_LOGIN=on` 且宿主有 TTY；非手动触发另有 30 分钟跨进程冷却 (`codebuddy-login-attempt.json`)，手动 `/codebuddy-login` 不受限并重置冷却
 - 会话内自愈：`event` 钩子捕获 401 与 403 → 自动刷新 → toast 提示重试 (不自动重放用户消息，避免副作用重复)
 - 账号切换检测：sidecar `~/.local/share/opencode/codebuddy-account.json` 记录 `uid` 与 `nickname`，与当前令牌绑定账号不一致即提示
 - 渠道指纹净化：出站 body 按**跨度改写** (不是整条替换 system，用户 AGENTS.md 指令完整保留) ，覆盖 `content`、`reasoning_content`、`reasoning` 与工具参数
@@ -90,6 +91,7 @@ node scripts/verify-fingerprint.mjs   # 指纹净化黄金回归测试 (零依�
 | `CODEBUDDY_FINGERPRINT_SCOPE` | `system-assistant` | `all` 改写全部 role；`system-assistant` 只改 system + assistant (工具入参始终改写)  |
 | `CODEBUDDY_RELOCATE_TAGS` | `system-reminder,user_info` | 逗号分隔的注入块标签名 (A2 迁移) ；置 `off` 或空值停用  |
 | `CODEBUDDY_TURN_REQUEST_ID` | 开启 | 置 `off` 退回每请求新 ID (关闭用量页回合归并)  |
+| `CODEBUDDY_AUTO_LOGIN` | 关闭 | 置 `on` 才允许启动期/会话级自愈自动打开登录浏览器 (默认只落盘链接，避免 boot / 多开实例反复弹登录页)  |
 | `CODEBUDDY_DEVICE_TOKEN` | 关闭 | 置 `on` 才附带自签的 `X-Device-Token` |
 | `CODEBUDDY_TURING_NATIVE` | 自动发现 | 指定 TuringShield 原生插件路径 (文件或目录均可)  |
 | `CODEBUDDY_TURING_NATIVE_DISABLED` | 未设置 | 置 `1` 完全关闭设备令牌能力 |

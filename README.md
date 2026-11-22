@@ -85,6 +85,41 @@ opencode providers login --provider codebuddy
 | `/codebuddy-login` | 重新登录 CodeBuddy (自动打开浏览器完成 IOA 登录) |
 | `/codebuddy-doctor` | 体检输出：凭据状态与到期时间、刷新可行性、模型发现数量、设备令牌、当前绑定账号 |
 
+> **注意** `/codebuddy-login` 的实现依赖 `command.execute.before`：插件在该钩子里启动登录并清空 `output.parts`，但 OpenCode 1.19.6 仍会为这条命令起一轮模型调用 (日志可见 `stream providerID=...`)，空消息通常只换来模型一句"请提供具体任务"。它是"能用但有模型开销"的入口，不是零模型路径。真正不经过模型的登录方式见下节。
+
+## 零模型登录路径 (推荐)
+
+三条路径互不依赖，都只要求用户完成浏览器里的两步 (微信扫码、选择登录账号)：
+
+1. **OpenCode 原生 CLI** (最省事，不需要模型)
+
+    ```bash
+    opencode auth login -p codebuddy
+    ```
+
+    走插件 `auth.methods` 声明的 OAuth：生成 state → 打开浏览器 → 轮询令牌 → 经 `client.auth.set` 落盘。
+
+2. **独立脚本** (不需要 OpenCode，也不需要模型)
+
+    ```bash
+    npm run login
+    ```
+
+    等价于 `node scripts/codebuddy-login.mjs`，选项：
+
+    | 选项 | 作用 |
+    |---|---|
+    | `--timeout <秒>` | 等待用户完成登录的时长，默认 300 |
+    | `--no-open` | 不自动打开浏览器，只打印链接 |
+    | `--dry-run` | 只申请 state 并打印链接，不打开浏览器也不轮询 |
+    | `--file <路径>` | 指定 `auth.json` 路径 |
+
+    脚本直接原子写回 `~/.local/share/opencode/auth.json` (写前备份)，登录后用 `/v3/config` 自检 craft 模型数。写完需要**重启 OpenCode** 才能让宿主内存里的旧凭据失效。
+
+3. **OpenCode 内斜杠命令**：`/codebuddy-login` (见上节注意)
+
+登录链接同时写入 `~/.local/share/opencode/codebuddy-login-url.txt`，浏览器打不开时可复制该文件内容。
+
 ## 查看可用模型
 
 ```bash
@@ -174,6 +209,7 @@ opencode
 | `CODEBUDDY_FINGERPRINT_SCOPE` | 净化作用范围：`all` 改写全部 role，`system-assistant` 只改 system + assistant (默认) | 否 |
 | `CODEBUDDY_RELOCATE_TAGS` | 逗号分隔的注入块标签名 (默认 `system-reminder,user_info`) ；置 `off` 或空值停用 A2 迁移 | 否 |
 | `CODEBUDDY_TURN_REQUEST_ID` | 置 `off` 退回每请求新 ID (关闭用量页回合归并) | 否 |
+| `CODEBUDDY_AUTO_LOGIN` | 置 `on` 才允许启动期/会话级自愈自动打开登录浏览器；默认只落盘登录链接 | 否 |
 | `CODEBUDDY_DEVICE_TOKEN` | 置 `on` 才附带自签的 `X-Device-Token` | 否 |
 | `CODEBUDDY_TURING_NATIVE` | 指定 TuringShield 原生插件路径 (文件或目录均可) ，默认自动发现 | 否 |
 | `CODEBUDDY_TURING_NATIVE_DISABLED` | 置 `1` 完全关闭设备令牌能力 | 否 |
@@ -246,7 +282,7 @@ OpenCode CLI
 
 ### 凭据自愈
 
-启动期自检 (凭据缺失或刷新失败则拉起浏览器重登) + 会话内 401/403 自动续期 + 账号切换检测 (sidecar `~/.local/share/opencode/codebuddy-account.json`) 。
+启动期自检 (凭据缺失或刷新失败时把登录链接写入 `~/.local/share/opencode/codebuddy-login-url.txt` 并提示执行 `/codebuddy-login`，默认不自动弹浏览器) + 会话内 401/403 自动续期 + 账号切换检测 (sidecar `~/.local/share/opencode/codebuddy-account.json`) 。
 
 ## 已知限制
 

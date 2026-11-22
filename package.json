@@ -12,6 +12,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "login": "node scripts/codebuddy-login.mjs",
     "prepublishOnly": "tsc"
   },
   "peerDependencies": {
