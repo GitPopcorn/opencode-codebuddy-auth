@@ -106,6 +106,15 @@ const DEFAULT_MODEL: RemoteModel = { id: "auto", name: "Auto", maxInputTokens: 1
 
 const DISCOVERY_TIMEOUT_MS = 5000;
 
+/** token 主动刷新请求的超时毫秒数 (原先裸 fetch 无超时, 可能无限挂起阻塞启动) */
+const REFRESH_TIMEOUT_MS = 3000;
+
+/** 模型发现磁盘缓存文件路径 (启动关键路径优先读它, 不联网) */
+const MODELS_CACHE_FILE = path.join(os.homedir(), ".cache", "opencode", "plugin-cache", "codebuddy-models.json");
+
+/** 模型发现缓存有效期毫秒数 (默认 24 小时) */
+const MODELS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
 let resolvedServerUrl = CONFIG.serverUrl;
 let resolvedDomain = CONFIG.domain;
 
@@ -2628,6 +2637,8 @@ async function refreshAccessToken(
 					// 真实客户端始终带 X-User-Id；解不出来时宁可不发，也不发空值
 					...(userId ? { "X-User-Id": userId } : {}),
 				},
+				// NOTE 原为裸 fetch 无超时, 网络劣化时会无限挂起阻塞启动
+				signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
 				body: "{}",
 			},
 		);
@@ -3483,6 +3494,68 @@ export async function diagnoseForTest(): Promise<DiagnosisReport> {
 	}
 }
 
+// ============================================================================
+// 模型发现磁盘缓存 (启动关键路径不联网, 避免每次启动都等待远端 discovery)
+// ============================================================================
+
+/** 模型发现磁盘缓存结构 */
+type ModelsCache = { version: number; updatedAt: number; models: RemoteModel[] };
+
+/**
+ * 判断模型发现缓存是否仍在有效期内
+ * @param {ModelsCache|null} cache 缓存对象
+ * @return {Boolean} 是否新鲜可用
+ * @author MiniMax-M3.1-Flash
+ * @date 2026-12-17
+ */
+function isModelsCacheFresh(cache: ModelsCache | null): boolean {
+	if (!cache || cache.models.length === 0) return false;
+	const age = Date.now() - cache.updatedAt;
+	
+	return (age >= 0) && (age < MODELS_CACHE_TTL_MS);
+}
+
+/**
+ * 读取模型发现磁盘缓存 (不存在或损坏时返回 null)
+ * @return {ModelsCache|null} 缓存对象
+ * @author MiniMax-M3.1-Flash
+ * @date 2026-12-17
+ */
+function readModelsCache(): ModelsCache | null {
+	try {
+		if (!fs.existsSync(MODELS_CACHE_FILE)) return null;
+		const parsed = JSON.parse(fs.readFileSync(MODELS_CACHE_FILE, "utf8")) as Partial<ModelsCache>;
+		if (!parsed || !Array.isArray(parsed.models)) return null;
+		
+		return {
+			version: Number(parsed.version) || 1,
+			updatedAt: Number(parsed.updatedAt) || 0,
+			models: parsed.models as RemoteModel[],
+		};
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * 写入模型发现磁盘缓存 (失败静默, 缓存不可用不应影响启动)
+ * @param {RemoteModel[]} models 模型列表
+ * @author MiniMax-M3.1-Flash
+ * @date 2026-12-17
+ */
+function writeModelsCache(models: RemoteModel[]): void {
+	try {
+		fs.mkdirSync(path.dirname(MODELS_CACHE_FILE), { recursive: true });
+		fs.writeFileSync(
+			MODELS_CACHE_FILE,
+			JSON.stringify({ version: 1, updatedAt: Date.now(), models }),
+			"utf8",
+		);
+	} catch {
+		// NOTE 缓存写入失败不影响主流程
+	}
+}
+
 export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 	// 统一的日志出口 —— 各钩子共用，模块级 hostLog 供闭包外的钩子复用
 	const log: LogFn = (level, message) => {
@@ -3573,13 +3646,29 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 						}
 					}
 					if (accessToken) {
-						const work = fetchRemoteModels(accessToken, log);
-						discovered = await Promise.race([
-							work,
-							new Promise<RemoteModel[]>((resolve) =>
-								setTimeout(() => resolve([]), DISCOVERY_TIMEOUT_MS),
-							),
-						]);
+						// STEP 模型列表优先取磁盘缓存, 启动关键路径不联网
+						const cachedModels = readModelsCache();
+						if (isModelsCacheFresh(cachedModels)) {
+							discovered = cachedModels!.models;
+							log(
+								"info",
+								`[${VERSION_TAG}] using ${discovered.length} cached models (age ${Math.round((Date.now() - cachedModels!.updatedAt) / 1000)}s)`,
+							);
+						} else {
+							const work = fetchRemoteModels(accessToken, log);
+							discovered = await Promise.race([
+								work,
+								new Promise<RemoteModel[]>((resolve) =>
+									setTimeout(() => resolve([]), DISCOVERY_TIMEOUT_MS),
+								),
+							]);
+							if (discovered.length > 0) {
+								writeModelsCache(discovered);
+							} else if (cachedModels && cachedModels.models.length > 0) {
+								// NOTE 远端不可用时回落陈旧缓存, 宁可列表略旧也不让模型列表退化为单个默认模型
+								discovered = cachedModels.models;
+							}
+						}
 					}
 				}
 			} catch {
@@ -3596,13 +3685,12 @@ export const CodeBuddyAuthPlugin: Plugin = async (input) => {
 			}
 
 			// 账号比对：token 绑定的账号与侧车不一致 => 说明用户换了账号
-			// 加超时兜底 —— 账号比对是附加能力，绝不能拖住启动流程
+			// NOTE 账号比对是附加提示能力, 不阻塞启动关键路径; 超时上限收紧到 2 s
 			if (accessToken) {
-				try {
-					await withTimeout(reportAccountChange(accessToken, log), 5000, undefined);
-				} catch {
+				const accountCheck = withTimeout(reportAccountChange(accessToken, log), 2000, undefined);
+				void accountCheck.catch(() => {
 					/* 账号比对失败不影响主流程 */
-				}
+				});
 			}
 
 			// 需要登录：绝不阻塞启动 —— 默认只提示 + 落盘链接，不自动弹浏览器
